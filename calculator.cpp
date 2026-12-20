@@ -519,13 +519,74 @@ std::string errorMessage() {
     return message && *message ? message : "SDL2 or font initialization failed";
 }
 
+struct ExactTrig {
+    std::string label;
+    bool undefined=false;
+};
+
+ExactTrig exactTrig(const Expression& expression,const Values& values) {
+    int index=expression.root;
+    int sign=1;
+    while (expression.nodes[index].op=="neg") {
+        index=expression.nodes[index].args[0];
+        sign=-sign;
+    }
+    const auto& node=expression.nodes[index];
+    const auto& op=node.op;
+    if (op!="sin" && op!="cos" && op!="tan" && op!="sec" && op!="csc" && op!="cot") return {};
+    const int argument=node.args[0];
+    const Real angle=evaluate(expression,argument,values);
+    if (!std::isfinite(angle)) return {};
+    const Real unit=values.degrees ? 15 : pi/12;
+    const Real nearest=std::round(angle/unit);
+    if (std::abs(nearest)>1e7L) return {};
+    if (values.degrees) {
+        if (angle!=nearest*unit) return {};
+    } else if (angle!=0) {
+        const Real tolerance=4*std::numeric_limits<Real>::epsilon()*std::abs(angle);
+        if (!usesSymbol(expression,argument,"pi") || std::abs(angle-nearest*unit)>tolerance) return {};
+    }
+
+    static const char* sine[]{"0","(√6−√2)/4","1/2","√2/2","√3/2","(√6+√2)/4","1"};
+    static const char* cosine[]{"1","(√6+√2)/4","√3/2","√2/2","1/2","(√6−√2)/4","0"};
+    static const char* tangent[]{"0","2−√3","√3/3","1","√3","2+√3",""};
+    static const char* secant[]{"1","√6−√2","2√3/3","√2","2","√6+√2",""};
+    static const char* cosecant[]{"","√6+√2","2","√2","2√3/3","√6−√2","1"};
+    static const char* cotangent[]{"","2+√3","√3","1","√3/3","2−√3","0"};
+    const int turn=(static_cast<int>(nearest)%24+24)%24;
+    const int half=turn%12, slot=std::min(half,12-half);
+    const int sineSign=turn<=12 ? 1 : -1;
+    const int cosineSign=turn<6 || turn>18 ? 1 : -1;
+    const char* label;
+    if (op=="sin" || op=="csc") {
+        label=(op=="sin" ? sine : cosecant)[slot];
+        sign*=sineSign;
+    } else if (op=="cos" || op=="sec") {
+        label=(op=="cos" ? cosine : secant)[slot];
+        sign*=cosineSign;
+    } else {
+        label=(op=="tan" ? tangent : cotangent)[slot];
+        sign*=sineSign*cosineSign;
+    }
+    if (!*label) return {"",true};
+    const std::string value=label;
+    if (sign>0 || value=="0") return {value,false};
+    return {value=="2−√3" || value=="2+√3" || value=="√6−√2" || value=="√6+√2"
+                ? "−("+value+")" : "−"+value,false};
+}
+
 class Calculator {
     Screen screen;
     Editor input;
     Values values;
-    std::vector<std::pair<std::string,Real>> history;
-    std::string result="0", page="@basic";
+    struct Entry { std::string expression; Real answer; std::string exact; };
+    std::vector<Entry> history;
+    std::string result="0", exactResult, page="@basic";
     bool scientific=false, hasResult=false;
+
+    std::string display(Real value,const std::string& exact) const {
+        return !scientific && !exact.empty() ? exact : format(value,scientific);
+    }
 
     void calculate() {
         try {
@@ -533,13 +594,15 @@ class Calculator {
             for (const auto* symbol : {"x","y","z","t"})
                 if (usesSymbol(expression,expression.root,symbol))
                     throw std::runtime_error("Use a numerical expression");
-            const Real answer=evaluate(expression,expression.root,values);
-            if (!std::isfinite(answer)) throw std::runtime_error("Undefined or out of range");
+            const auto exact=exactTrig(expression,values);
+            const Real answer=exact.label=="0" ? 0 : evaluate(expression,expression.root,values);
+            if (exact.undefined || !std::isfinite(answer)) throw std::runtime_error("Undefined or out of range");
             values.ans=answer;
+            exactResult=exact.label;
             hasResult=true;
-            history.insert(history.begin(),{input.value,answer});
+            history.insert(history.begin(),{input.value,answer,exactResult});
             if (history.size()>30) history.pop_back();
-            result=format(answer,scientific);
+            result=display(answer,exactResult);
         } catch (const std::exception& error) {
             hasResult=false;
             result=error.what();
@@ -552,7 +615,7 @@ class Calculator {
         else if (id=="@angle") values.degrees=!values.degrees;
         else if (id=="@format") {
             scientific=!scientific;
-            if (hasResult) result=format(values.ans,scientific);
+            if (hasResult) result=display(values.ans,exactResult);
         } else if (id=="@mc") values.mem=0;
         else if (id=="@ms" || id=="@m+" || id=="@m-") {
             if (!hasResult) { result="Calculate a result first"; return; }
@@ -566,9 +629,10 @@ class Calculator {
         else if (id=="@clear") { input.reset(); result="0"; hasResult=false; }
         else if (id.rfind("@entry",0)==0) {
             const auto& entry=history[std::stoul(id.substr(6))];
-            input.reset(entry.first);
-            values.ans=entry.second;
-            result=format(values.ans,scientific);
+            input.reset(entry.expression);
+            values.ans=entry.answer;
+            exactResult=entry.exact;
+            result=display(values.ans,exactResult);
             hasResult=true;
             page="@basic";
         } else if (id=="@neg") {
@@ -613,7 +677,7 @@ class Calculator {
             if (history.empty()) screen.label("No calculations yet",28,394,muted);
             const int shown=std::min(7,static_cast<int>(history.size()));
             for (int i=0;i<shown;++i) screen.button({24,378+i*44,852,40},
-                history[i].first+" = "+format(history[i].second),"@entry"+std::to_string(i));
+                history[i].expression+" = "+display(history[i].answer,history[i].exact),"@entry"+std::to_string(i));
         } else if (page=="@math") {
             Keys keys=templates;
             keys.insert(keys.end(),{{"10ˣ","powten(?)"},{"n!","!"},{"mod","mod(?,?)"},{"=","@go"},

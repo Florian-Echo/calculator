@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -601,14 +602,88 @@ struct Curve {
 
 struct Point { Real x,y; };
 
+template<class Sample>
+std::vector<Real> axisRoots(const Sample& sample,Real start,Real end,int count) {
+    std::vector<Real> roots;
+    if (!(start<end)) return roots;
+    const Real step=(end-start)/count;
+    std::vector<Real> values(count+1);
+    const auto position=[&](int i) { return i==count ? end : start+i*step; };
+    for (int i=0;i<=count;++i) values[i]=sample(position(i));
+    const auto nonzero=[](Real y){return std::isfinite(y) && y!=0;};
+    const auto crosses=[&](Real a,Real b) {
+        return nonzero(a) && nonzero(b) && (a<0)!=(b<0);
+    };
+    const auto add=[&](Real x) {
+        if (roots.empty() || std::abs(x-roots.back())>step*1e-5L) roots.push_back(x);
+    };
+    for (int i=0;i<=count;++i) {
+        const Real y=values[i];
+        if (y==0 && (i==0 || nonzero(values[i-1])) && (i==count || nonzero(values[i+1]))) {
+            add(position(i));
+        } else if (i>0 && crosses(values[i-1],y)) {
+            Real a=position(i-1), b=position(i), fa=values[i-1], fb=y;
+            const Real tolerance=std::min(std::abs(fa),std::abs(fb))*1e-9L;
+            bool continuous=true;
+            for (int repeat=0;repeat<64;++repeat) {
+                const Real mid=a+(b-a)/2;
+                if (mid==a || mid==b) break;
+                const Real fm=sample(mid);
+                if (!std::isfinite(fm)) { continuous=false; break; }
+                if (fm==0) { a=b=mid; fa=fb=0; break; }
+                if ((fa<0)==(fm<0)) { a=mid; fa=fm; }
+                else { b=mid; fb=fm; }
+            }
+            if (continuous) {
+                const Real x=std::abs(fa)<=std::abs(fb) ? a : b;
+                const Real error=std::min(std::abs(fa),std::abs(fb));
+                const Real before=sample(std::max(start,x-step/1024));
+                const Real after=sample(std::min(end,x+step/1024));
+                const Real nearby=nonzero(before) && nonzero(after)
+                    ? std::min(std::abs(before),std::abs(after))*1e-7L : 0;
+                if (error<=std::max(tolerance,nearby)) add(x);
+            }
+        } else if (i>0 && i<count && nonzero(values[i-1]) && nonzero(y) &&
+                   nonzero(values[i+1]) && !crosses(values[i-1],y) && !crosses(y,values[i+1]) &&
+                   std::abs(y)<std::abs(values[i-1]) && std::abs(y)<=std::abs(values[i+1])) {
+            Real a=position(i-1), b=position(i+1);
+            const Real tolerance=std::min(std::abs(values[i-1]),std::abs(values[i+1]))*1e-11L;
+            for (int repeat=0;repeat<72;++repeat) {
+                const Real left=a+(b-a)/3, right=b-(b-a)/3;
+                const Real fl=sample(left), fr=sample(right);
+                if (!std::isfinite(fl) || !std::isfinite(fr)) { a=b=position(i); break; }
+                if (std::abs(fl)<std::abs(fr)) b=right;
+                else a=left;
+            }
+            const Real mid=a+(b-a)/2;
+            if (std::abs(sample(mid))<=tolerance) add(mid);
+        } else if (i>0 && std::isfinite(values[i-1])!=std::isfinite(y)) {
+            Real finite=std::isfinite(y) ? position(i) : position(i-1);
+            Real invalid=std::isfinite(y) ? position(i-1) : position(i);
+            for (int repeat=0;repeat<64;++repeat) {
+                const Real mid=finite+(invalid-finite)/2;
+                if (mid==finite || mid==invalid) break;
+                if (std::isfinite(sample(mid))) finite=mid;
+                else invalid=mid;
+            }
+            if (sample(finite)==0) add(finite);
+        }
+    }
+    return roots;
+}
+
+struct AxisPoint { Point position; size_t curve; };
+
 class Plotter {
     Screen screen;
     Editor input;
     std::vector<Curve> curves;
     std::vector<std::vector<std::array<int,4>>> cache;
+    std::vector<AxisPoint> intercepts;
+    std::optional<AxisPoint> selected;
     std::string status;
     Real scale=60, centerX=0, centerY=0;
-    bool dirty=true, dragging=false;
+    bool dirty=true, axisDirty=true, pressed=false, dragging=false;
     int lastX=0,lastY=0,page=0;
 
     Point toWorld(Real px,Real py) const {
@@ -617,6 +692,80 @@ class Plotter {
 
     Point toPixel(Real x,Real y) const {
         return {graph.x+graph.w/2+(x-centerX)*scale,graph.y+graph.h/2-(y-centerY)*scale};
+    }
+
+    void addIntercept(Point location,size_t index) {
+        const auto pixel=toPixel(location.x,location.y);
+        if (!(pixel.x>=graph.x && pixel.x<graph.x+graph.w &&
+              pixel.y>=graph.y && pixel.y<graph.y+graph.h)) return;
+        for (const auto& point : intercepts) {
+            if (point.curve==index && std::abs(point.position.x-location.x)*scale<0.5L &&
+               std::abs(point.position.y-location.y)*scale<0.5L) return;
+        }
+        intercepts.push_back({location,index});
+    }
+
+    void findIntercepts() {
+        intercepts.clear();
+        const auto topLeft=toWorld(graph.x,graph.y);
+        const auto bottomRight=toWorld(graph.x+graph.w,graph.y+graph.h);
+        const bool hasXAxis=bottomRight.y<=0 && topLeft.y>=0;
+        const bool hasYAxis=topLeft.x<=0 && bottomRight.x>=0;
+        for (size_t i=0;i<curves.size();++i) {
+            const auto& curve=curves[i];
+            if (curve.type==CurveType::Explicit) {
+                const auto yAt=[&](Real x) { Values v; v.x=x; return evaluate(curve.lhs,curve.lhs.root,v); };
+                if (hasYAxis) addIntercept({0,yAt(0)},i);
+                if (hasXAxis) for (const Real x : axisRoots(yAt,topLeft.x,bottomRight.x,graph.w))
+                    addIntercept({x,0},i);
+            } else if (curve.type==CurveType::Implicit) {
+                const auto residual=[&](Real x,Real y) {
+                    Values v; v.x=x; v.y=y;
+                    const Real a=evaluate(curve.lhs,curve.lhs.root,v), b=evaluate(curve.rhs,curve.rhs.root,v);
+                    return (a-b)/std::max({1.0L,std::abs(a),std::abs(b)});
+                };
+                if (hasXAxis) for (const Real x : axisRoots([&](Real x){return residual(x,0);},topLeft.x,bottomRight.x,graph.w))
+                    addIntercept({x,0},i);
+                if (hasYAxis) for (const Real y : axisRoots([&](Real y){return residual(0,y);},bottomRight.y,topLeft.y,graph.h))
+                    addIntercept({0,y},i);
+            } else {
+                const auto coordinate=[&](const Expression& expr,Real t) {
+                    Values v; v.t=t; return evaluate(expr,expr.root,v);
+                };
+                if (hasXAxis) for (const Real t : axisRoots([&](Real t){return coordinate(curve.rhs,t);},curve.from,curve.to,1400))
+                    addIntercept({coordinate(curve.lhs,t),0},i);
+                if (hasYAxis) for (const Real t : axisRoots([&](Real t){return coordinate(curve.lhs,t);},curve.from,curve.to,1400))
+                    addIntercept({0,coordinate(curve.rhs,t)},i);
+            }
+        }
+    }
+
+    void selectIntercept(int x,int y) {
+        selected.reset();
+        Real nearest=18*18;
+        for (const auto& point : intercepts) {
+            const auto p=toPixel(point.position.x,point.position.y);
+            const Real distance=(p.x-x)*(p.x-x)+(p.y-y)*(p.y-y);
+            if (distance<nearest) { nearest=distance; selected=point; }
+        }
+    }
+
+    void drawIntercepts() {
+        for (const auto& point : intercepts) {
+            const auto p=toPixel(point.position.x,point.position.y);
+            const int x=static_cast<int>(std::lround(p.x)), y=static_cast<int>(std::lround(p.y));
+            screen.fill({x-5,y-5,11,11},background);
+            screen.fill({x-3,y-3,7,7},colors[point.curve]);
+        }
+        if (!selected) return;
+        const auto p=toPixel(selected->position.x,selected->position.y);
+        if (!(p.x>=graph.x && p.x<graph.x+graph.w && p.y>=graph.y && p.y<graph.y+graph.h)) return;
+        const std::string label="≈ ("+format(selected->position.x)+", "+format(selected->position.y)+")";
+        const int w=std::min(graph.w-12,screen.measure(label)+24);
+        const int x=std::clamp(static_cast<int>(p.x)+12,graph.x+6,graph.x+graph.w-w-6);
+        const int y=std::clamp(static_cast<int>(p.y)-43,graph.y+6,graph.y+graph.h-44);
+        screen.fill({x,y,w,36},background);
+        screen.label(label,x+12,y+4,colors[selected->curve],w-24);
     }
 
     void zoom(Real factor,int px,int py) {
@@ -709,6 +858,12 @@ class Plotter {
                 else sampled(curves[i],cache[i]);
             }
             dirty=false;
+            axisDirty=true;
+            intercepts.clear();
+        }
+        if (axisDirty && !dragging) {
+            findIntercepts();
+            axisDirty=false;
         }
         screen.fill(graph,surface);
         SDL_RenderSetClipRect(screen.renderer,&graph);
@@ -743,6 +898,7 @@ class Plotter {
             for (const auto& line : cache[i])
                 SDL_RenderDrawLine(screen.renderer,line[0],line[1],line[2],line[3]);
         }
+        drawIntercepts();
         SDL_RenderSetClipRect(screen.renderer,nullptr);
     }
 
@@ -779,7 +935,8 @@ class Plotter {
             if (append && curves.size()==colors.size()) { status="Remove a curve before adding another"; return; }
             if (!append) curves.clear();
             curves.push_back(std::move(curve));
-            status="Drag to pan";
+            status="Tap a dot for coordinates";
+            selected.reset();
             dirty=true;
         } catch (const std::exception& error) { status=error.what(); }
     }
@@ -787,7 +944,7 @@ class Plotter {
     void action(const std::string& id) {
         if (id=="@go") plot(false);
         else if (id=="@add") plot(true);
-        else if (id=="@remove") { if (!curves.empty()) curves.pop_back(); dirty=true; }
+        else if (id=="@remove") { if (!curves.empty()) curves.pop_back(); selected.reset(); dirty=true; }
         else if (id=="@in" || id=="@out") zoom(id=="@in" ? 1.25L : 0.8L,graph.x+graph.w/2,graph.y+graph.h/2);
         else if (id=="@reset") { scale=60; centerX=centerY=0; dirty=true; }
         else if (id=="@numbers") page=0;
@@ -821,11 +978,20 @@ public:
             if (event.type==SDL_MOUSEBUTTONDOWN && event.button.button==SDL_BUTTON_LEFT) {
                 lastX=event.button.x; lastY=event.button.y;
                 const SDL_Point point{lastX,lastY};
-                dragging=SDL_PointInRect(&point,&graph);
-                if (!dragging) action(screen.hit(lastX,lastY));
-            } else if (event.type==SDL_MOUSEBUTTONUP || (event.type==SDL_WINDOWEVENT &&
-                       (event.window.event==SDL_WINDOWEVENT_FOCUS_LOST || event.window.event==SDL_WINDOWEVENT_LEAVE))) dragging=false;
-            else if (event.type==SDL_MOUSEMOTION && dragging) {
+                pressed=SDL_PointInRect(&point,&graph);
+                dragging=false;
+                if (!pressed) action(screen.hit(lastX,lastY));
+            } else if (event.type==SDL_MOUSEBUTTONUP && event.button.button==SDL_BUTTON_LEFT) {
+                const SDL_Point point{event.button.x,event.button.y};
+                if (pressed && !dragging && SDL_PointInRect(&point,&graph)) selectIntercept(point.x,point.y);
+                pressed=dragging=false;
+            } else if (event.type==SDL_WINDOWEVENT &&
+                       (event.window.event==SDL_WINDOWEVENT_FOCUS_LOST || event.window.event==SDL_WINDOWEVENT_LEAVE)) {
+                pressed=dragging=false;
+            } else if (event.type==SDL_MOUSEMOTION && pressed) {
+                if (!dragging && std::abs(event.motion.x-lastX)+std::abs(event.motion.y-lastY)<8) continue;
+                dragging=true;
+                selected.reset();
                 centerX=std::clamp(centerX-(event.motion.x-lastX)/scale,-1e10L,1e10L);
                 centerY=std::clamp(centerY+(event.motion.y-lastY)/scale,-1e10L,1e10L);
                 lastX=event.motion.x; lastY=event.motion.y; dirty=true;
